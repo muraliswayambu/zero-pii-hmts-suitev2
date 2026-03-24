@@ -295,7 +295,6 @@
     collapseStartedAt: 0
   };
   let sessionKey = null;
-  let useFallbackCrypto = false;
   let encryptionQueue = Promise.resolve();
   const textEncoder = new TextEncoder();
   const textDecoder = new TextDecoder();
@@ -320,45 +319,14 @@
   }
   async function initSessionCrypto() {
     if (sessionKey) return sessionKey;
-
-    const canUseNativeCrypto = !!(window.crypto && window.crypto.subtle && location.protocol !== 'file:');
-
-    if (!canUseNativeCrypto) {
-      if (location.protocol === 'file:') {
-        console.warn('[HMTS Zero-PII] Local file protocol detected. Forcing Poly-Cipher fallback to prevent native crypto freeze.');
-      } else {
-        console.warn('[HMTS Zero-PII] Web Crypto unavailable. Engaging offline Poly-Cipher fallback.');
-      }
-      sessionKey = { _ephemeralSecret: Math.floor(Math.random() * 255) + 1 };
-      useFallbackCrypto = true;
-      state.sessionCryptoReady = true;
-      return sessionKey;
-    }
-
-    try {
-      sessionKey = await window.crypto.subtle.generateKey(
-        { name: 'AES-GCM', length: 256 },
-        false,
-        ['encrypt', 'decrypt']
-      );
-      useFallbackCrypto = false;
-    } catch (err) {
-      console.warn('[HMTS Zero-PII] Native crypto initialization failed. Engaging Poly-Cipher fallback.', err);
-      sessionKey = { _ephemeralSecret: Math.floor(Math.random() * 255) + 1 };
-      useFallbackCrypto = true;
-    }
-
+    if (!window.crypto || !window.crypto.subtle) throw new Error('Web Crypto API unavailable in this browser.');
+    sessionKey = await window.crypto.subtle.generateKey(
+      { name: 'AES-GCM', length: 256 },
+      false,
+      ['encrypt', 'decrypt']
+    );
     state.sessionCryptoReady = true;
     return sessionKey;
-  }
-
-  function getSecureIv() {
-    if (window.crypto && window.crypto.getRandomValues) {
-      return window.crypto.getRandomValues(new Uint8Array(12));
-    }
-    const iv = new Uint8Array(12);
-    for (let i = 0; i < 12; i++) iv[i] = Math.floor(Math.random() * 256);
-    return iv;
   }
   function queueEncryptedLog(entry) {
     const testName = entry.test_name || 'Unknown';
@@ -371,42 +339,20 @@
       if (state.sessionCollapsed) return;
       if (!sessionKey) await initSessionCrypto();
       const json = JSON.stringify(entry);
-      const iv = getSecureIv();
+      const iv = window.crypto.getRandomValues(new Uint8Array(12));
       const plaintext = textEncoder.encode(json);
-      let ciphertext;
-      if (!useFallbackCrypto) {
-        ciphertext = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, sessionKey, plaintext);
-      } else {
-        const enc = new Uint8Array(plaintext.length);
-        for (let i = 0; i < plaintext.length; i++) {
-          enc[i] = plaintext[i] ^ sessionKey._ephemeralSecret;
-        }
-        ciphertext = enc.buffer;
-      }
+      const ciphertext = await window.crypto.subtle.encrypt({ name: 'AES-GCM', iv }, sessionKey, plaintext);
       plaintext.fill(0);
       state.logs.push({ iv, ciphertext });
-    }).catch(err => {
-      console.error('Encrypted logging failed:', err);
-    });
+    }).catch(err => console.error('Encrypted logging failed:', err));
     return encryptionQueue;
   }
   async function decryptLogBlock(block) {
     if (!sessionKey) throw new Error('Session key unavailable.');
-    let json;
-    if (!useFallbackCrypto) {
-      const plaintext = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: block.iv }, sessionKey, block.ciphertext);
-      const bytes = new Uint8Array(plaintext);
-      json = textDecoder.decode(bytes);
-      bytes.fill(0);
-    } else {
-      const data = new Uint8Array(block.ciphertext);
-      const plain = new Uint8Array(data.length);
-      for (let i = 0; i < data.length; i++) {
-        plain[i] = data[i] ^ sessionKey._ephemeralSecret;
-      }
-      json = textDecoder.decode(plain);
-      plain.fill(0);
-    }
+    const plaintext = await window.crypto.subtle.decrypt({ name: 'AES-GCM', iv: block.iv }, sessionKey, block.ciphertext);
+    const bytes = new Uint8Array(plaintext);
+    const json = textDecoder.decode(bytes);
+    bytes.fill(0);
     return JSON.parse(json);
   }
   async function collapseSession(options = {}) {
@@ -554,18 +500,7 @@
       <div class="space"></div>
       <button class="primary btn-full" id="goBtn">${btnText}</button>
     </div>`);
-    await new Promise(resolve => {
-      const btn = s.querySelector('#goBtn');
-      let fired = false;
-      const trigger = (e) => {
-        if (fired) return;
-        fired = true;
-        if (e && e.cancelable) e.preventDefault();
-        resolve();
-      };
-      btn.addEventListener('click', trigger, { passive: false });
-      btn.addEventListener('touchend', trigger, { passive: false });
-    });
+    await new Promise(r=>s.querySelector('#goBtn').addEventListener('click',r,{once:true}));
     setProgress(testNo);
   }
 
@@ -1452,51 +1387,55 @@
   // ══════════════════════════════════════════════════════════════════════════
   async function intro() {
     setProgress(0);setStatus('HMTS Suite');
-    const subtleReady = !!(window.crypto && window.crypto.subtle && location.protocol !== 'file:');
+    const subtleReady = !!(window.crypto && window.crypto.subtle);
+    const secureContextNote = window.isSecureContext ? '' : '<p class="smallnote muted">Current context is not marked secure by the browser.</p>';
     const cryptoWarning = subtleReady
-      ? '<p class="smallnote" style="color:#4cd28d;">✓ Secure Context detected. Hardware-accelerated Zero-PII active.</p>'
-      : `<div style="margin:12px 0 0;padding:14px 16px;border:1px solid #c5862b;border-radius:12px;background:rgba(197, 134, 43, 0.15)">
-          <p style="margin:0 0 8px;font-weight:800;color:#ffd166">⚠ Offline Poly-Cipher Mode Engaged</p>
-          <p style="margin:0;color:#e7edf5;font-size:14px;">${location.protocol === 'file:' ? 'Desktop local file detected. The suite has automatically switched to a software cipher to prevent browser freezing.' : 'The browser restricted hardware cryptography. The suite has automatically switched to a software cipher to preserve the architecture.'}</p>
+      ? '<p class="smallnote">Zero-PII session crypto will initialize when you begin.</p>'
+      : `<div style="margin:12px 0 0;padding:14px 16px;border:1px solid #7d3138;border-radius:12px;background:rgba(127,30,40,0.28)">
+          <p style="margin:0 0 8px;font-weight:800;color:#ffd1d4">Zero-PII cryptographic engine offline</p>
+          <p style="margin:0 0 8px;color:#ffd1d4">This browser has blocked <span class="mono">window.crypto.subtle</span>. Open the suite from <strong>HTTPS</strong> or <strong>localhost</strong>. Some mobile browsers disable Web Crypto when an HTML file is launched directly from local storage.</p>
+          ${secureContextNote}
         </div>`;
     const s=screen(`<div class="card">
       <h1>HMTS Behavioral Testing Suite</h1>
       <p class="muted">Version 3.1 · Browser-based timing study · ${IS_MOBILE?'Mobile':'Desktop'} mode</p>
       <div class="space"></div>
       <p><strong>ID:</strong> <span class="mono">${state.participantId}</span></p>
-      <p>7 short tests · CSV saves automatically at the end.</p>
+      <p>7 short tests · approximately 15–20 minutes · CSV saves automatically at the end.</p>
+      <p class="muted">Research note: timing precision varies by device. This is exploratory pilot data consistent with the HMTS framework.</p>
       ${cryptoWarning}
       <div class="space"></div>
-      <button class="primary btn-full" id="startBtn">Begin Suite</button>
+      <button class="primary btn-full" id="startBtn" ${subtleReady ? '' : 'disabled aria-disabled="true"'}>Begin Suite</button>
     </div>`);
+
     const startBtn = s.querySelector('#startBtn');
+    if (!subtleReady) return new Promise(()=>{});
+
     await new Promise((resolve,reject)=>{
       let fired = false;
-      const trigger = async (ev) => {
+      const teardown = () => {
+        startBtn.removeEventListener('click', handleStart);
+        startBtn.removeEventListener('touchend', handleStart);
+        startBtn.removeEventListener('pointerup', handleStart);
+      };
+      const handleStart = async (ev) => {
         if (fired) return;
         fired = true;
-        if (ev && ev.cancelable) ev.preventDefault();
-        startBtn.textContent = 'Initializing Vault...';
-        startBtn.style.opacity = '0.7';
-        startBtn.disabled = true;
-        await new Promise(r => setTimeout(r, 50));
         try {
+          if (ev && typeof ev.preventDefault === 'function') ev.preventDefault();
           await initSessionCrypto();
+          teardown();
           resolve();
         } catch (err) {
-          startBtn.textContent = 'Begin Suite';
-          startBtn.style.opacity = '';
-          startBtn.disabled = false;
           fired = false;
           reject(err);
         }
       };
-      startBtn.addEventListener('click', trigger, { passive:false });
-      startBtn.addEventListener('touchend', trigger, { passive:false });
-      startBtn.addEventListener('pointerup', trigger, { passive:false });
+      startBtn.addEventListener('click', handleStart, { passive:false });
+      startBtn.addEventListener('touchend', handleStart, { passive:false });
+      startBtn.addEventListener('pointerup', handleStart, { passive:false });
     });
   }
-
 
   // ══════════════════════════════════════════════════════════════════════════
   // RUN
